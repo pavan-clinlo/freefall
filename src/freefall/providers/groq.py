@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -28,7 +29,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..redact import redact_provider_text
-from ._http import DONE, _safe_error_text, _sse_data, client, finish_later, model_not_found_hint
+from . import _http
+from ._http import DONE, _safe_error_text, _sse_data, finish_later, model_not_found_hint
 from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
 
 SQUARE_SIZE = 768
@@ -65,7 +67,7 @@ def parse_duration(value: str | None) -> float | None:
     s = re.sub(r"\s+", "", value.strip().lower())
     try:
         n = float(s)
-        return n if n >= 0 else None
+        return n if math.isfinite(n) and n >= 0 else None
     except ValueError:
         pass
     total = 0.0
@@ -123,6 +125,8 @@ def should_fail_fast_429(headers: httpx.Headers, body: bytes) -> tuple[bool, flo
 
 
 def format_duration_short(seconds: float) -> str:
+    if not math.isfinite(seconds):
+        return "unknown"
     s = max(0, int(round(seconds)))
     if s >= 3600:
         h, rem = divmod(s, 3600)
@@ -190,7 +194,10 @@ class RateBucket:
     learned_itpm_limit: int = 0
 
     def learn_from_429(self, body: bytes, num_images: int) -> None:
-        m = _ITPM_RE.search(body.decode("utf-8", "replace"))
+        text = body.decode("utf-8", "replace")
+        if num_images <= 0 or _DAILY_LIMIT_RE.search(text):
+            return
+        m = _ITPM_RE.search(text)
         if not m:
             return
         lim, _used, req = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -243,7 +250,7 @@ class RateBucket:
             self.remaining_requests = None
         return None
 
-    def wait_needed(self, estimated_tokens: int) -> float:
+    def wait_needed(self, estimated_tokens: int, *, has_images: bool = True) -> float:
         now = time.monotonic()
         if self.remaining_tokens is None:
             return 0.0
@@ -251,8 +258,8 @@ class RateBucket:
             self.remaining_tokens = None
             return 0.0
         eff_limit = self.limit_tokens or 0
-        if self.learned_itpm_limit > 0 and (eff_limit == 0 or self.learned_itpm_limit < eff_limit):
-            # Subtract the gap between TPM and ITPM so we wait while ITPM is still full.
+        if has_images and self.learned_itpm_limit > 0 and (eff_limit == 0 or self.learned_itpm_limit < eff_limit):
+            # Subtract the gap between TPM and ITPM so image calls wait while ITPM is still full.
             gap = (self.limit_tokens - self.learned_itpm_limit) if self.limit_tokens else 0
             eff_remaining = max(0, self.remaining_tokens - gap)
             eff_limit = self.learned_itpm_limit
@@ -315,18 +322,17 @@ async def groq_stream(
             retry_after=daily_wait,
         )
 
-    proactive_wait = bucket.wait_needed(_estimate_tokens(bucket, len(send_images)))
+    proactive_wait = bucket.wait_needed(_estimate_tokens(bucket, len(send_images)), has_images=bool(send_images))
     if proactive_wait > 0:
         await asyncio.sleep(proactive_wait)
 
     url = f"{provider.base_url}/chat/completions"
     headers = provider.headers()
     payload = provider.payload(messages, send_images, max_tokens)
-    c = client(provider.base_url)
+    c = _http.client(provider.base_url)
 
     for attempt in range(MAX_429_RETRIES + 1):
         provider.timing = StreamTiming()
-        yielded = False
         resp = await c.send(c.build_request("POST", url, headers=headers, json=payload), stream=True)
         handed_off = False
         try:
@@ -336,8 +342,9 @@ async def groq_stream(
                 body = await resp.aread()
                 bucket.learn_from_429(body, len(send_images))
                 fail_fast, wait_s = should_fail_fast_429(resp.headers, body)
-                if not fail_fast and attempt < MAX_429_RETRIES and not yielded:
+                if not fail_fast and attempt < MAX_429_RETRIES:
                     await resp.aclose()
+                    handed_off = True
                     await asyncio.sleep(wait_s)
                     continue
                 detail = _safe_error_text(body)
@@ -398,7 +405,6 @@ async def groq_stream(
                 for choice in ev.get("choices") or []:
                     delta_text = (choice.get("delta") or {}).get("content")
                     if delta_text:
-                        yielded = True
                         provider.timing.mark_token()
                         yield delta_text
                     if choice.get("finish_reason") == "length":

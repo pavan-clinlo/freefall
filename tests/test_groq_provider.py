@@ -76,6 +76,8 @@ def test_is_groq_url(url, expected):
         ("1h2m3s", 3723.0),
         ("12.5", 12.5),
         ("0s", 0.0),
+        ("inf", None),
+        ("nan", None),
         (None, None),
         ("", None),
         ("-5s", None),
@@ -147,6 +149,14 @@ def test_rate_bucket_itpm_gap_and_multi_image_pacing():
     assert b.learned_req_tokens == 3100
     wait = b.wait_needed(groq_mod._estimate_tokens(b, 2))
     assert wait > 0
+    # Text-only calls pace against TPM, not the ITPM gap.
+    assert b.wait_needed(groq_mod._estimate_tokens(b, 0), has_images=False) == 0.0
+    # Daily or text-only 429 bodies must not overwrite learned ITPM limits.
+    b2 = groq_mod.RateBucket()
+    b2.learn_from_429(b"Limit 100000, Used 99900, Requested 500 tokens per day (TPD)", num_images=1)
+    b2.learn_from_429(b"Limit 5000, Used 4900, Requested 600", num_images=0)
+    assert b2.learned_itpm_limit == 0
+    assert groq_mod.format_duration_short(float("inf")) == "unknown"
 
 
 def test_to_square_frame_resize_and_dark_gray_pad():
@@ -224,7 +234,6 @@ def test_groq_stream_retries_transient_429_and_squares_images(monkeypatch):
 
     c = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(_http, "client", lambda base_url="": c)
-    monkeypatch.setattr(groq_mod, "client", lambda base_url="": c)
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
 
@@ -260,7 +269,7 @@ def test_groq_stream_fails_fast_on_rpd_without_retry(monkeypatch):
         )
 
     c = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(groq_mod, "client", lambda base_url="": c)
+    monkeypatch.setattr(_http, "client", lambda base_url="": c)
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
 
     p = get_provider("groq:qwen/qwen3.8-27b", Config())
