@@ -69,6 +69,36 @@ def test_make_backend_registers_groq_live(monkeypatch):
     backend = make_backend("groq-live:qwen/qwen3.8-27b", cfg)
     assert isinstance(backend, groq_live.GroqLiveBackend)
     assert backend.fast_model == "openai/gpt-oss-20b"
+    assert backend.base_url == groq_live.GROQ_LIVE_DEFAULT_BASE_URL
+    assert backend._key == "test-key"
+
+
+def test_create_does_not_reuse_non_groq_openai_compatible_credentials(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "groq-only-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "other-vendor-key")
+    cfg = Config()
+    cfg.set_key_env("groq", "GROQ_API_KEY")
+    cfg.base_urls["openai-compatible"] = "https://private-vllm.example.com/v1"
+    backend = make_backend("groq-live:qwen/qwen3.8-27b", cfg)
+    assert backend.base_url == groq_live.GROQ_LIVE_DEFAULT_BASE_URL
+    assert backend._key == "groq-only-key"
+
+    # Without a groq key, a non-Groq openai-compatible key must not be sent to Groq.
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    cfg_no_groq = Config()
+    cfg_no_groq.base_urls["openai-compatible"] = "https://private-vllm.example.com/v1"
+    try:
+        make_backend("groq-live:qwen/qwen3.8-27b", cfg_no_groq)
+        raise AssertionError("expected ProviderError when no Groq key is configured")
+    except ProviderError:
+        pass
+
+    # When openai-compatible explicitly targets Groq, reusing its URL/key is allowed.
+    cfg_compat_groq = Config()
+    cfg_compat_groq.base_urls["openai-compatible"] = "https://api.groq.com/openai/v1"
+    backend2 = make_backend("groq-live:qwen/qwen3.8-27b", cfg_compat_groq)
+    assert backend2.base_url == "https://api.groq.com/openai/v1"
+    assert backend2._key == "other-vendor-key"
 
 
 def test_gpt_oss_routing_sets_max_tokens_600_and_text_only(monkeypatch):
@@ -110,9 +140,11 @@ def test_gpt_oss_routing_sets_max_tokens_600_and_text_only(monkeypatch):
 
 def test_vision_429_falls_back_to_fast_text_model(monkeypatch):
     calls: list[str] = []
+    seen_system: list[str] = []
 
     async def fake_call_groq(self, model, messages, images):
         calls.append(model)
+        seen_system.append(messages[0].content)
         if model == self.model:
             raise ProviderError("rate limited", status=429)
         return "SAY: Fallback worked.\n", Usage(in_text=20, out_text=5)
@@ -134,6 +166,7 @@ def test_vision_429_falls_back_to_fast_text_model(monkeypatch):
 
     events = asyncio.run(go())
     assert calls == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    assert "rate-limited" in seen_system[1]
     assert any(ev.kind == "transcript_out" and "Fallback worked." in ev.text for ev in events)
 
 
@@ -183,3 +216,33 @@ def test_instant_fast_path_skips_llm(monkeypatch):
     tools = [ev for ev in events if ev.kind == "tool_call"]
     assert len(tools) == 1
     assert tools[0].name == "act" and tools[0].args["lines"] == ['open "Safari"']
+
+
+def test_spawn_turn_cancels_previous_active_turn():
+    cancelled: list[str] = []
+
+    async def go():
+        b = groq_live.GroqLiveBackend(api_key="test-key", speak=False)
+        started = asyncio.Event()
+
+        async def slow():
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.append("first")
+                raise
+
+        b._spawn_turn(slow())
+        await started.wait()
+
+        async def second():
+            return None
+
+        b._spawn_turn(second())
+        await b._turn_task
+        await asyncio.sleep(0)
+        await b.close()
+
+    asyncio.run(go())
+    assert cancelled == ["first"]

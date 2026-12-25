@@ -23,11 +23,11 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 import wave
 from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -46,7 +46,18 @@ GROQ_LIVE_FAST_MODEL = "openai/gpt-oss-20b"
 GROQ_LIVE_STT_MODEL = "whisper-large-v3-turbo"
 GROQ_ORPHEUS_MODEL = "canopylabs/orpheus-v1-english"
 GROQ_LIVE_OUT_RATE = 24_000
-TTS_ECHO_GUARD_S = 0.6
+
+
+def _is_groq_url(base_url: str) -> bool:
+    """True when ``base_url`` targets ``groq.com`` or a subdomain of it."""
+    if not base_url:
+        return False
+    try:
+        host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "groq.com" or host.endswith(".groq.com")
+
 
 GROQ_LIVE_PROMPT = """You are Freefall Live, a concise voice and screen assistant.
 Reply with tagged lines ONLY (no markdown, no code fences, no extra prose):
@@ -357,7 +368,6 @@ class GroqLiveBackend:
         self._call_seq = 0
         self._turn_task: asyncio.Task[None] | None = None
         self._warm_task: asyncio.Task[None] | None = None
-        self._tts_safe_after = 0.0
         self._local_stt = None
         self._force_groq_stt = os.environ.get("GROQ_LIVE_STT", "").strip().lower() == "groq"
         self._groq_stt = OpenAITranscription(
@@ -434,6 +444,9 @@ class GroqLiveBackend:
                 await self._q.put(LiveEvent("turn_complete"))
 
     def _spawn_turn(self, coro) -> None:
+        prev = self._turn_task
+        if prev is not None and not prev.done():
+            prev.cancel()
         self._turn_task = asyncio.create_task(coro)
 
     async def _cancel_turn(self, *, interrupted: bool) -> None:
@@ -446,7 +459,6 @@ class GroqLiveBackend:
             except BaseException:
                 pass
         if interrupted and was_running:
-            self._tts_safe_after = min(self._tts_safe_after, time.monotonic() + TTS_ECHO_GUARD_S)
             await self._q.put(LiveEvent("interrupted"))
 
     async def _transcribe(self, pcm: bytes) -> str:
@@ -486,9 +498,6 @@ class GroqLiveBackend:
             return
         pcm = await synthesize_tts_pcm24(text, self._key, self.base_url)
         if pcm and not self._closed:
-            now = time.monotonic()
-            dur_s = len(pcm) / 2 / GROQ_LIVE_OUT_RATE
-            self._tts_safe_after = max(now, self._tts_safe_after) + dur_s + TTS_ECHO_GUARD_S
             await self._q.put(LiveEvent("audio_out", audio=pcm))
 
     async def _handle_text_utterance(self, text: str, *, speak_audio: bool = True) -> None:
@@ -550,8 +559,17 @@ class GroqLiveBackend:
             raise
         except ProviderError as exc:
             if want_vision and chosen_model != self.fast_model and exc.status == 429:
+                fallback_messages = [
+                    Message(
+                        "system",
+                        self._system
+                        + "\nNote: screen vision is temporarily rate-limited; do not guess screen contents. "
+                        "Tell the user briefly or delegate if they asked about what is on screen.",
+                    ),
+                    *messages[1:],
+                ]
                 try:
-                    reply_text, usage = await self._call_groq(self.fast_model, messages, ())
+                    reply_text, usage = await self._call_groq(self.fast_model, fallback_messages, ())
                 except ProviderError as exc2:
                     await self._q.put(LiveEvent("error", text=str(exc2)[:180]))
                     msg = "Groq rate limit reached. Try again shortly."
@@ -658,7 +676,7 @@ class GroqLiveBackend:
             model,
             self._key,
             self.base_url,
-            vendor="openai-compatible",
+            vendor="groq",
             reasoning_effort=effort,
         )
         chunks: list[str] = []
@@ -693,8 +711,14 @@ class GroqLiveBackend:
 
 
 def create(model: str, config, silence_ms: int = 400, **kw) -> GroqLiveBackend:
-    base_url = config.base_url("groq") or config.base_url("openai-compatible") or GROQ_LIVE_DEFAULT_BASE_URL
-    api_key = config.api_key("groq") or config.api_key("openai-compatible")
+    groq_url = config.base_url("groq")
+    compat_url = config.base_url("openai-compatible")
+    # Default openai-compatible base URL is http://localhost:8000/v1, so only
+    # reuse its URL/key when it actually targets a Groq endpoint.
+    compat_is_groq = _is_groq_url(compat_url)
+    use_compat_key = compat_is_groq and (not groq_url or groq_url == GROQ_LIVE_DEFAULT_BASE_URL)
+    base_url = groq_url or (compat_url if compat_is_groq else GROQ_LIVE_DEFAULT_BASE_URL)
+    api_key = config.api_key("groq") or (config.api_key("openai-compatible") if use_compat_key else None)
     return GroqLiveBackend(
         model=model or GROQ_LIVE_VISION_MODEL,
         api_key=api_key,
