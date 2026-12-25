@@ -688,7 +688,9 @@ class LiveAgent:
         s = self.s
         now = s.clock.now()
         decision = classify_confirm_reply(text)
-        self.user_text = text
+        # Final transcript ends the utterance, so the next partial starts fresh
+        # even if no speech-start event arrives in between.
+        self.user_text = ""
         if decision is True:
             if started_at is None or started_at < pending.shown_at + CONFIRM_SETTLE_S:
                 self.trace.append({"t": round(now, 3), "user": text[-200:], "confirm_voice": "too_soon"})

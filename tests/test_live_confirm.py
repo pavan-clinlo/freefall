@@ -595,3 +595,19 @@ def test_session_instant_close_window_emits_confirm_request(monkeypatch):
         await s.close()
 
     asyncio.run(run())
+
+
+def test_final_confirm_transcript_resets_user_text_before_next_partial():
+    async def run():
+        a, s = _agent(t=10.0, duplex=False)
+        s.open_confirm("cid-reset", "quit Safari")
+        s.clock.t = 12.0
+        await a._on_event(LiveEvent("transcript_in", text="confirm", final=True))
+        assert a.user_text == ""
+        await a._on_event(LiveEvent("transcript_in", text="open notes", final=False))
+        user_calls = [
+            c.kwargs for c in s.emit.call_args_list if c.args[0] == "live.transcript" and c.kwargs.get("role") == "user"
+        ]
+        assert user_calls[-1]["text"] == "open notes"
+
+    asyncio.run(run())
