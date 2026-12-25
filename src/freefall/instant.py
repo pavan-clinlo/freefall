@@ -147,6 +147,16 @@ def is_browser(app: str | None) -> bool:
     return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
+def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
+    mac = resolve_platform(platform) == "macos"
+    if name == "back":
+        return ("cmd", "[") if mac else ("alt", "left")
+    if name == "forward":
+        return ("cmd", "]") if mac else ("alt", "right")
+    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    return ("cmd" if mac else "control", key)
+
+
 # Unambiguous macOS app aliases: only rewritten when the target bundle actually
 # exists on disk so offline tests and Macs without an app keep existing behavior.
 MACOS_APP_ALIASES: dict[str, str] = {
@@ -162,7 +172,6 @@ MACOS_APP_ALIASES: dict[str, str] = {
     "outlook": "Microsoft Outlook",
     "teams": "Microsoft Teams",
     "calc": "Calculator",
-    "activity monitor": "Activity Monitor",
 }
 
 _STANDARD_FOLDERS: dict[str, str] = {
@@ -246,16 +255,6 @@ def resolve_open_target(
     if alias and exists(alias):
         return alias
     return None
-
-
-def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
-    mac = resolve_platform(platform) == "macos"
-    if name == "back":
-        return ("cmd", "[") if mac else ("alt", "left")
-    if name == "forward":
-        return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
-    return ("cmd" if mac else "control", key)
 
 
 _REPEAT = re.compile(
